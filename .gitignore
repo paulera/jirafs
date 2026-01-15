@@ -1,0 +1,8 @@
+.DS_Store
+jirafs
+*.swp
+*.swo
+*~
+.env.local
+.env
+/tmp

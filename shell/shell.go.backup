@@ -1,0 +1,912 @@
+package shell
+
+import (
+	"fmt"
+	"io"
+	"jirafs/vfs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/chzyer/readline"
+)
+
+// Shell represents the interactive shell
+type Shell struct {
+	navigator *vfs.Navigator
+	executor  *Executor
+	rl        *readline.Instance
+}
+
+// NewShell creates a new shell
+func NewShell(navigator *vfs.Navigator) (*Shell, error) {
+	executor := NewExecutor(navigator)
+
+	rl, err := readline.NewEx(&readline.Config{
+		Prompt:            "> ",
+		HistoryFile:       filepath.Join(os.Getenv("HOME"), ".jirafs_history"),
+		InterruptPrompt:   "^C",
+		EOFPrompt:         "exit",
+		HistorySearchFold: true,
+		AutoComplete:      newCompleter(navigator),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &Shell{
+		navigator: navigator,
+		executor:  executor,
+		rl:        rl,
+	}, nil
+}
+
+// Run starts the shell loop
+func (s *Shell) Run() error {
+	defer s.rl.Close()
+
+	for {
+		// Update prompt
+		s.rl.SetPrompt(s.getPrompt())
+
+		// Read line
+		line, err := s.rl.Readline()
+		if err != nil {
+			if err == readline.ErrInterrupt {
+				continue
+			} else if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		// Try built-in commands first
+		if s.executeBuiltin(line) {
+			continue
+		}
+
+		// Parse and execute command
+		cmd, err := ParseCommand(line)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error parsing command: %v\n", err)
+			continue
+		}
+
+		if cmd == nil {
+			continue
+		}
+
+		if err := s.executor.Execute(cmd); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		}
+	}
+}
+
+// executeBuiltin executes built-in commands
+func (s *Shell) executeBuiltin(line string) bool {
+	parts := strings.Fields(line)
+	if len(parts) == 0 {
+		return true
+	}
+
+	cmd := parts[0]
+	args := parts[1:]
+
+	switch cmd {
+	case "exit", "quit":
+		os.Exit(0)
+		return true
+
+	case "cd":
+		path := "/"
+		if len(args) > 0 {
+			path = args[0]
+		}
+		if err := s.navigator.ChangeDir(path); err != nil {
+			fmt.Fprintf(os.Stderr, "cd: %v\n", err)
+		}
+		return true
+
+	case "pwd":
+		fmt.Println(s.navigator.CurrentPath())
+		return true
+
+	case "ls":
+		// Parse ls flags
+		showAll := false
+		longFormat := false
+		var targetPath string
+
+		for _, arg := range args {
+			if arg == "--help" {
+				fmt.Println("Usage: ls [OPTIONS] [PATH]")
+				fmt.Println("\nOptions:")
+				fmt.Println("  -a           Show hidden files (starting with .)")
+				fmt.Println("  -l           Long format (detailed view)")
+				fmt.Println("  --help       Show this help message")
+				return true
+			} else if arg == "-a" {
+				showAll = true
+			} else if arg == "-l" {
+				longFormat = true
+			} else if arg == "-la" || arg == "-al" {
+				showAll = true
+				longFormat = true
+			} else if !strings.HasPrefix(arg, "-") {
+				targetPath = arg
+			}
+		}
+
+		if targetPath == "" {
+			targetPath = "."
+		}
+
+		s.executeLS(targetPath, showAll, longFormat)
+		return true
+
+	case "mkdir":
+		if len(args) == 0 {
+			fmt.Fprintf(os.Stderr, "mkdir: missing operand\n")
+			return true
+		}
+		for _, path := range args {
+			if err := s.navigator.MakeDir(path); err != nil {
+				fmt.Fprintf(os.Stderr, "mkdir: %v\n", err)
+			}
+		}
+		return true
+
+	case "help", "?":
+		s.showHelp()
+		return true
+
+	case "info", "comments", "transitions", "description", "links", "attachments":
+		s.executeIssueCommand(cmd, args)
+		return true
+
+	case "issues":
+		s.executeIssuesCommand(args)
+		return true
+
+	default:
+		return false
+	}
+}
+
+// executeLS executes ls command with colors and flags
+func (s *Shell) executeLS(path string, showAll bool, longFormat bool) {
+	entries, err := s.navigator.ListDir(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ls: %v\n", err)
+		return
+	}
+
+	// Filter hidden files if -a not specified
+	var filtered []vfs.DirEntry
+	for _, entry := range entries {
+		if !showAll && strings.HasPrefix(entry.Name, ".") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+
+	// Sort entries: by type first (dir, file, exec, unmaterialized), then by name
+	sort.Slice(filtered, func(i, j int) bool {
+		// Define type priority
+		typeI := 0
+		if filtered[i].IsDir {
+			typeI = 0
+		} else if filtered[i].Exists && filtered[i].IsExec {
+			typeI = 1
+		} else if filtered[i].Exists {
+			typeI = 2
+		} else {
+			typeI = 3 // unmaterialized
+		}
+
+		typeJ := 0
+		if filtered[j].IsDir {
+			typeJ = 0
+		} else if filtered[j].Exists && filtered[j].IsExec {
+			typeJ = 1
+		} else if filtered[j].Exists {
+			typeJ = 2
+		} else {
+			typeJ = 3 // unmaterialized
+		}
+
+		if typeI != typeJ {
+			return typeI < typeJ
+		}
+		return filtered[i].Name < filtered[j].Name
+	})
+
+	if longFormat {
+		// Long format: permissions, date, type, name
+		for _, entry := range filtered {
+			perms := "-rw-r--r--"
+			typeStr := "file "
+			if entry.IsDir {
+				perms = "drwxr-xr-x"
+				typeStr = "dir  "
+			} else if entry.IsExec {
+				perms = "-rwxr-xr-x"
+				typeStr = "exec "
+			}
+			if !entry.Exists {
+				perms = "lrw-r--r--" // link-like for unmaterialized
+				typeStr = "?file"
+			}
+
+			// Get file info for timestamp
+			timestamp := "-               "
+			realPath, err := s.navigator.ResolvePath(filepath.Join(path, entry.Name))
+			if err == nil {
+				if info, err := os.Stat(realPath); err == nil {
+					timestamp = info.ModTime().Format("2006-01-02 15:04")
+				}
+			}
+
+			fmt.Printf("%s  %s  %s  %s\n", perms, timestamp, typeStr, vfs.ColorEntry(entry))
+		}
+	} else {
+		// Columnar display
+		s.printColumns(filtered)
+	}
+}
+
+// printColumns prints entries in columns like Unix ls (vertical arrangement)
+func (s *Shell) printColumns(entries []vfs.DirEntry) {
+	if len(entries) == 0 {
+		return
+	}
+
+	// Calculate column width based on longest entry name
+	maxWidth := 0
+	for _, entry := range entries {
+		displayName := entry.Name
+		if entry.IsDir {
+			displayName += "/"
+		}
+		width := len(displayName)
+		if width > maxWidth {
+			maxWidth = width
+		}
+	}
+
+	// Add padding
+	maxWidth += 2
+
+	// Get terminal width (default 80)
+	termWidth := 80
+
+	// Calculate number of columns
+	numCols := termWidth / maxWidth
+	if numCols < 1 {
+		numCols = 1
+	}
+
+	// Calculate number of rows needed
+	numRows := (len(entries) + numCols - 1) / numCols
+
+	// Print entries in column-major order (fill columns top to bottom)
+	for row := 0; row < numRows; row++ {
+		for col := 0; col < numCols; col++ {
+			idx := col*numRows + row
+			if idx >= len(entries) {
+				break
+			}
+
+			entry := entries[idx]
+			coloredName := vfs.ColorEntry(entry)
+			fmt.Print(coloredName)
+
+			// Calculate padding
+			displayLen := len(entry.Name)
+			if entry.IsDir {
+				displayLen++
+			}
+			padding := maxWidth - displayLen
+
+			// Add padding if not last column
+			if col < numCols-1 && idx+numRows < len(entries) {
+				fmt.Print(strings.Repeat(" ", padding))
+			}
+		}
+		fmt.Println()
+	}
+}
+
+// getPrompt returns the current prompt
+func (s *Shell) getPrompt() string {
+	// Get the real working directory (where the user actually is)
+	realPath := s.navigator.GetRealPath()
+
+	// Convert to home-relative path if possible
+	home := os.Getenv("HOME")
+	if home != "" && strings.HasPrefix(realPath, home) {
+		realPath = "~" + realPath[len(home):]
+	}
+
+	// Colorize prompt: cyan for path, white for >
+	return fmt.Sprintf("\033[36m%s\033[0m > ", realPath)
+}
+
+// showHelp shows help message
+func (s *Shell) showHelp() {
+	fmt.Println("JiraFS Shell - Navigate Jira like a filesystem")
+	fmt.Println()
+	fmt.Println("Built-in commands:")
+	fmt.Println("  cd <path>        Change directory")
+	fmt.Println("  ls [path]        List directory contents")
+	fmt.Println("  pwd              Print working directory")
+	fmt.Println("  mkdir <path>     Create directory")
+	fmt.Println("  help             Show this help")
+	fmt.Println("  exit, quit       Exit shell")
+	fmt.Println()
+	fmt.Println("Issue commands (when in an issue folder):")
+	fmt.Println("  info             Display issue information")
+	fmt.Println("  description      Display issue description")
+	fmt.Println("  comments         Display issue comments")
+	fmt.Println("  transitions      Display status transition history")
+	fmt.Println("  links            Display issue links")
+	fmt.Println("  attachments      Display issue attachments")
+	fmt.Println()
+	fmt.Println("Directory commands:")
+	fmt.Println("  issues           List all issues in current directory")
+	fmt.Println()
+	fmt.Println("All other commands are passed to the system shell.")
+	fmt.Println("You can use pipes and standard Unix tools.")
+	fmt.Println()
+	fmt.Println("Create a .jql file with a JQL query to populate issues.")
+	fmt.Println("Execute .jql files directly: ./query.jql | jq")
+}
+
+// executeIssueCommand executes issue-specific display commands
+func (s *Shell) executeIssueCommand(cmd string, args []string) {
+	// Get current directory name to determine issue key
+	realPath := s.navigator.GetRealPath()
+	issueKey := filepath.Base(realPath)
+
+	// Check if we're in an issue directory (contains a dash)
+	if !strings.Contains(issueKey, "-") {
+		fmt.Fprintf(os.Stderr, "%s: not in an issue directory\n", cmd)
+		return
+	}
+
+	switch cmd {
+	case "links":
+		s.showLinks(realPath, issueKey)
+		return
+	case "attachments":
+		s.showAttachments(realPath, issueKey)
+		return
+	case "description":
+		s.showDescription(realPath, issueKey)
+		return
+	case "info":
+		s.showInfo(realPath, issueKey)
+		return
+	case "comments":
+		s.showComments(realPath, issueKey)
+		return
+	case "transitions":
+		s.showTransitions(realPath, issueKey)
+		return
+	}
+}
+
+// showInfo displays issue information with aligned values
+func (s *Shell) showInfo(issueDir string, issueKey string) {
+\tfilePath := filepath.Join(issueDir, issueKey+".info.yaml")
+\tif _, err := os.Stat(filePath); err != nil {
+\t\tif err := s.navigator.MaterializeIfNeeded(filePath); err != nil {
+\t\t\tfmt.Fprintf(os.Stderr, "info: failed to load data: %v\n", err)
+\t\t\treturn
+\t\t}
+\t}
+
+\tcontent, err := os.ReadFile(filePath)
+\tif err != nil {
+\t\tfmt.Fprintf(os.Stderr, "info: %v\n", err)
+\t\treturn
+\t}
+
+\tlines := strings.Split(string(content), "\n")
+\tmaxKeyLen := 0
+\tfor _, line := range lines {
+\t\tif strings.Contains(line, ": ") {
+\t\t\tparts := strings.SplitN(line, ": ", 2)
+\t\t\tif len(parts[0]) > maxKeyLen {
+\t\t\t\tmaxKeyLen = len(parts[0])
+\t\t\t}
+\t\t}
+\t}
+
+\tfor _, line := range lines {
+\t\tif line == "" {
+\t\t\tcontinue
+\t\t}
+\t\tif strings.Contains(line, ": ") {
+\t\t\tparts := strings.SplitN(line, ": ", 2)
+\t\t\tif len(parts) == 2 {
+\t\t\t\tkey := parts[0]
+\t\t\t\tvalue := parts[1]
+\t\t\t\tdots := strings.Repeat(".", maxKeyLen-len(key)+2)
+\t\t\t\tfmt.Printf("\033[36m%s\033[0m%s \033[1m%s\033[0m\n", key, dots, value)
+\t\t\t}
+\t\t}
+\t}
+}
+
+// showDescription displays issue description with markdown formatting
+func (s *Shell) showDescription(issueDir string, issueKey string) {
+\tfilePath := filepath.Join(issueDir, issueKey+".description.md")
+\tif _, err := os.Stat(filePath); err != nil {
+\t\tif err := s.navigator.MaterializeIfNeeded(filePath); err != nil {
+\t\t\tfmt.Fprintf(os.Stderr, "description: failed to load data: %v\n", err)
+\t\t\treturn
+\t\t}
+\t}
+
+\tcontent, err := os.ReadFile(filePath)
+\tif err != nil {
+\t\tfmt.Fprintf(os.Stderr, "description: %v\n", err)
+\t\treturn
+\t}
+
+\tlines := strings.Split(string(content), "\n")
+\tfor _, line := range lines {
+\t\tif strings.HasPrefix(line, "# ") {
+\t\t\t// Main header - cyan bold
+\t\t\tfmt.Printf("\033[1;36m%s\033[0m\n", line)
+\t\t} else if strings.HasPrefix(line, "## ") {
+\t\t\t// Subheader - yellow bold
+\t\t\tfmt.Printf("\033[1;33m%s\033[0m\n", line)
+\t\t} else if strings.HasPrefix(line, "### ") {
+\t\t\t// Sub-subheader - yellow
+\t\t\tfmt.Printf("\033[33m%s\033[0m\n", line)
+\t\t} else if strings.HasPrefix(line, "*") && strings.HasSuffix(line, "*") && !strings.HasPrefix(line, "**") {
+\t\t\t// Italic - gray
+\t\t\tfmt.Printf("\033[90m%s\033[0m\n", line)
+\t\t} else if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") {
+\t\t\t// List item - white with colored bullet
+\t\t\tfmt.Printf("\033[36m•\033[0m %s\n", strings.TrimPrefix(strings.TrimPrefix(line, "- "), "* "))
+\t\t} else if strings.Contains(line, "http://") || strings.Contains(line, "https://") {
+\t\t\t// Line with links - highlight URLs
+\t\t\tfmt.Println(s.highlightURLs(line))
+\t\t} else {
+\t\t\tfmt.Println(line)
+\t\t}
+\t}
+}
+
+// highlightURLs highlights URLs in text
+func (s *Shell) highlightURLs(text string) string {
+\twords := strings.Fields(text)
+\tfor i, word := range words {
+\t\tif strings.HasPrefix(word, "http://") || strings.HasPrefix(word, "https://") {
+\t\t\twords[i] = fmt.Sprintf("\033[34;4m%s\033[0m", word)
+\t\t}
+\t}
+\treturn strings.Join(words, " ")
+}
+
+// showComments displays issue comments
+func (s *Shell) showComments(issueDir string, issueKey string) {
+\tfilePath := filepath.Join(issueDir, issueKey+".comments.yaml")
+\tif _, err := os.Stat(filePath); err != nil {
+\t\tif err := s.navigator.MaterializeIfNeeded(filePath); err != nil {
+\t\t\tfmt.Fprintf(os.Stderr, "comments: failed to load data: %v\n", err)
+\t\t\treturn
+\t\t}
+\t}
+
+\tcontent, err := os.ReadFile(filePath)
+\tif err != nil {
+\t\tfmt.Fprintf(os.Stderr, "comments: %v\n", err)
+\t\treturn
+\t}
+
+\tlines := strings.Split(string(content), "\n")
+\tvar currentAuthor, currentDate, currentBody string
+\tinBody := false
+
+\tfor _, line := range lines {
+\t\tif strings.HasPrefix(line, "  - id: \") {
+\t\t\t// New comment starting, print previous if any
+\t\t\tif currentAuthor != \"\" {
+\t\t\t\ts.printComment(currentAuthor, currentDate, currentBody)
+\t\t\t\tcurrentAuthor, currentDate, currentBody = \"\", \"\", \"\"
+\t\t\t}
+\t\t\tinBody = false
+\t\t} else if strings.HasPrefix(line, \"    author: \") {
+\t\t\tcurrentAuthor = strings.TrimPrefix(line, \"    author: \")
+\t\t\tinBody = false
+\t\t} else if strings.HasPrefix(line, \"    created: \") {
+\t\t\tcurrentDate = strings.TrimPrefix(line, \"    created: \")
+\t\t\tinBody = false
+\t\t} else if strings.HasPrefix(line, \"    body: |\") {
+\t\t\tinBody = true
+\t\t\tcurrentBody = \"\"
+\t\t} else if inBody && strings.HasPrefix(line, \"      \") {
+\t\t\tif currentBody != \"\" {
+\t\t\t\tcurrentBody += \"\n\"
+\t\t\t}
+\t\t\tcurrentBody += strings.TrimPrefix(line, \"      \")
+\t\t} else if inBody {
+\t\t\tinBody = false
+\t\t}
+\t}
+
+\t// Print last comment
+\tif currentAuthor != \"\" {
+\t\ts.printComment(currentAuthor, currentDate, currentBody)
+\t}
+}
+
+// printComment prints a single comment
+func (s *Shell) printComment(author, date, body string) {
+\t// Parse date to more readable format
+\treadableDate := date
+\tif t, err := time.Parse(time.RFC3339, date); err == nil {
+\t\treadableDate = t.Format(\"2006-01-02 15:04\")
+\t}
+
+\tfmt.Printf(\"\033[1;33m%s\033[0m \033[90mon\033[0m \033[36m%s\033[0m:\n\", author, readableDate)
+\tif body != \"\" {
+\t\tfor _, line := range strings.Split(body, \"\n\") {
+\t\t\tfmt.Printf(\"  %s\n\", line)
+\t\t}
+\t}
+\tfmt.Println()
+}
+
+// showTransitions displays status transition history
+func (s *Shell) showTransitions(issueDir string, issueKey string) {
+\tfilePath := filepath.Join(issueDir, issueKey+\".transitions.yaml\")
+\tif _, err := os.Stat(filePath); err != nil {
+\t\tif err := s.navigator.MaterializeIfNeeded(filePath); err != nil {
+\t\t\tfmt.Fprintf(os.Stderr, \"transitions: failed to load data: %v\n\", err)
+\t\t\treturn
+\t\t}
+\t}
+
+\tcontent, err := os.ReadFile(filePath)
+\tif err != nil {
+\t\tfmt.Fprintf(os.Stderr, \"transitions: %v\n\", err)
+\t\treturn
+\t}
+
+\ttype transition struct {
+\t\tdate       time.Time
+\t\tdateStr    string
+\t\tfrom       string
+\t\tto         string
+\t\tauthor     string
+\t\telapsedStr string
+\t}
+
+\tvar transitions []transition
+\tlines := strings.Split(string(content), \"\n\")
+\tvar currentDate, currentFrom, currentTo, currentAuthor string
+
+\tfor _, line := range lines {
+\t\tif strings.HasPrefix(line, \"  - date: \") {
+\t\t\tif currentDate != \"\" {
+\t\t\t\tif t, err := time.Parse(time.RFC3339, currentDate); err == nil {
+\t\t\t\t\ttransitions = append(transitions, transition{
+\t\t\t\t\t\tdate:    t,
+\t\t\t\t\t\tdateStr: currentDate,
+\t\t\t\t\t\tfrom:    currentFrom,
+\t\t\t\t\t\tto:      currentTo,
+\t\t\t\t\t\tauthor:  currentAuthor,
+\t\t\t\t\t})
+\t\t\t\t}
+\t\t\t}
+\t\t\tcurrentDate = strings.TrimPrefix(line, \"  - date: \")
+\t\t} else if strings.HasPrefix(line, \"    status_from: \") {
+\t\t\tcurrentFrom = strings.TrimPrefix(line, \"    status_from: \")
+\t\t} else if strings.HasPrefix(line, \"    status_to: \") {
+\t\t\tcurrentTo = strings.TrimPrefix(line, \"    status_to: \")
+\t\t} else if strings.HasPrefix(line, \"    author_name: \") {
+\t\t\tcurrentAuthor = strings.TrimPrefix(line, \"    author_name: \")
+\t\t}
+\t}
+
+\t// Add last transition
+\tif currentDate != \"\" {
+\t\tif t, err := time.Parse(time.RFC3339, currentDate); err == nil {
+\t\t\ttransitions = append(transitions, transition{
+\t\t\t\tdate:    t,
+\t\t\t\tdateStr: currentDate,
+\t\t\t\tfrom:    currentFrom,
+\t\t\t\tto:      currentTo,
+\t\t\t\tauthor:  currentAuthor,
+\t\t\t})
+\t\t}
+\t}
+
+\t// Calculate time elapsed
+\tfor i := range transitions {
+\t\tif i == 0 {
+\t\t\ttransitions[i].elapsedStr = \"-\"
+\t\t} else {
+\t\t\telapsed := transitions[i].date.Sub(transitions[i-1].date)
+\t\t\tdays := int(elapsed.Hours() / 24)
+\t\t\tif days == 0 {
+\t\t\t\thours := int(elapsed.Hours())
+\t\t\t\tif hours == 0 {
+\t\t\t\t\ttransitions[i].elapsedStr = \"<1h\"
+\t\t\t\t} else {
+\t\t\t\t\ttransitions[i].elapsedStr = fmt.Sprintf(\"%dh\", hours)
+\t\t\t\t}
+\t\t\t} else if days == 1 {
+\t\t\t\ttransitions[i].elapsedStr = \"1d\"
+\t\t\t} else {
+\t\t\t\ttransitions[i].elapsedStr = fmt.Sprintf(\"%dd\", days)
+\t\t\t}
+\t\t}
+\t}
+
+\tif len(transitions) == 0 {
+\t\tfmt.Println(\"No status transitions found\")
+\t\treturn
+\t}
+
+\t// Print header
+\tfmt.Printf(\"\033[1m%-20s  %-20s  %-20s  %-8s  %s\033[0m\n\",
+\t\t\"Date\", \"From\", \"To\", \"Elapsed\", \"Author\")
+\tfmt.Println(strings.Repeat(\"-\", 100))
+
+\t// Print transitions
+\tfor _, t := range transitions {
+\t\tdateFormatted := t.date.Format(\"2006-01-02 15:04\")
+\t\tfmt.Printf(\"%-20s  \033[33m%-20s\033[0m  \033[32m%-20s\033[0m  \033[36m%-8s\033[0m  %s\n\",
+\t\t\tdateFormatted, t.from, t.to, t.elapsedStr, t.author)
+\t}
+}
+
+// showLinks displays issue links
+func (s *Shell) showLinks(issueDir string, issueKey string) {
+\tlinksPath := filepath.Join(issueDir, \"links\")
+
+\tif _, err := os.Stat(linksPath); err != nil {
+\t\tfmt.Println(\"No links found\")
+\t\treturn
+\t}
+
+\tentries, err := os.ReadDir(linksPath)
+\tif err != nil {
+\t\tfmt.Fprintf(os.Stderr, \"links: %v\n\", err)
+\t\treturn
+\t}
+
+\tif len(entries) == 0 {
+\t\tfmt.Println(\"No links found\")
+\t\treturn
+\t}
+
+\ttype linkInfo struct {
+\t\tlinkType   string
+\t\tlinkedKey  string
+\t\tlinkedInfo string
+\t}
+
+\tvar links []linkInfo
+
+\tfor _, entry := range entries {
+\t\tif !entry.IsDir() {
+\t\t\tcontinue
+\t\t}
+
+\t\tlinkType := entry.Name()
+\t\tlinkPath := filepath.Join(linksPath, linkType)
+
+\t\tlinkEntries, err := os.ReadDir(linkPath)
+\t\tif err != nil {
+\t\t\tcontinue
+\t\t}
+
+\t\tfor _, link := range linkEntries {
+\t\t\tif link.IsDir() {
+\t\t\t\tlinkedKey := link.Name()
+\t\t\t\t// Try to read the linked issue's info
+\t\t\t\tlinkedInfoPath := filepath.Join(linkPath, linkedKey, linkedKey+\".info.yaml\")
+\t\t\t\tsummary := \"\"
+\t\t\t\tif data, err := os.ReadFile(linkedInfoPath); err == nil {
+\t\t\t\t\tfor _, line := range strings.Split(string(data), \"\n\") {
+\t\t\t\t\t\tif strings.HasPrefix(line, \"summary: \") {
+\t\t\t\t\t\t\tsummary = strings.TrimPrefix(line, \"summary: \")
+\t\t\t\t\t\t\tbreak
+\t\t\t\t\t\t}
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t\tlinks = append(links, linkInfo{
+\t\t\t\t\tlinkType:   linkType,
+\t\t\t\t\tlinkedKey:  linkedKey,
+\t\t\t\t\tlinkedInfo: summary,
+\t\t\t\t})
+\t\t\t}
+\t\t}
+\t}
+
+\tif len(links) == 0 {
+\t\tfmt.Println(\"No links found\")
+\t\treturn
+\t}
+
+\t// Print header
+\tfmt.Printf(\"\033[1m%-12s  %-20s  %-12s  %s\033[0m\n\", \"Key\", \"Link Type\", \"Linked Key\", \"Linked Summary\")
+\tfmt.Println(strings.Repeat(\"-\", 100))
+
+\t// Print links
+\tfor _, link := range links {
+\t\tfmt.Printf(\"\033[36m%-12s\033[0m  \033[33m%-20s\033[0m  \033[36m%-12s\033[0m  %s\n\",
+\t\t\tissueKey, link.linkType, link.linkedKey, link.linkedInfo)
+\t}
+}
+
+// showAttachments displays issue attachments
+func (s *Shell) showAttachments(issueDir string, issueKey string) {
+\t// Need to fetch fresh issue data to get attachments
+\tissue, err := s.navigator.GetIssue(issueKey)
+\tif err != nil {
+\t\tfmt.Fprintf(os.Stderr, \"attachments: %v\n\", err)
+\t\treturn
+\t}
+
+\tif len(issue.Fields.Attachment) == 0 {
+\t\tfmt.Println(\"No attachments found\")
+\t\treturn
+\t}
+
+\tfor _, att := range issue.Fields.Attachment {
+\t\tfmt.Printf(\"\033[33m%s\033[0m: \033[34;4m%s\033[0m\n\", att.Filename, att.Content)
+\t}
+}
+
+// executeIssuesCommand lists all issues in the current folder
+func (s *Shell) executeIssuesCommand(args []string) {
+\trealPath := s.navigator.GetRealPath()
+
+\t// Get all entries in current directory
+\tentries, err := s.navigator.ListDir(\".\")
+\tif err != nil {
+\t\tfmt.Fprintf(os.Stderr, \"issues: %v\n\", err)
+\t\treturn
+\t}
+
+\ttype issueInfo struct {
+\t\tkey      string
+\t\tissueType string
+\t\tpriority string
+\t\tsummary  string
+\t\tstatus   string
+\t\tassignee string
+\t}
+
+\tvar issues []issueInfo
+
+\tfor _, entry := range entries {
+\t\tif !entry.IsDir() || !strings.Contains(entry.Name, \"-\") || strings.HasPrefix(entry.Name, \".\") {
+\t\t\tcontinue
+\t\t}
+
+\t\t// Skip links and parent directories
+\t\tif entry.Name == \"links\" || entry.Name == \"parent\" {
+\t\t\tcontinue
+\t\t}
+
+\t\tissueKey := entry.Name
+\t\tinfoPath := filepath.Join(realPath, issueKey, issueKey+\".info.yaml\")
+
+\t\t// Check if this is an imported issue folder
+\t\timportedMarker := filepath.Join(realPath, issueKey, \".imported\")
+\t\tif _, err := os.Stat(importedMarker); err != nil {
+\t\t\t// Not an imported folder, skip
+\t\t\tcontinue
+\t\t}
+
+\t\tif data, err := os.ReadFile(infoPath); err == nil {
+\t\t\tvar info issueInfo
+\t\t\tinfo.key = issueKey
+
+\t\t\tfor _, line := range strings.Split(string(data), \"\n\") {
+\t\t\t\tif strings.HasPrefix(line, \"type: \") {
+\t\t\t\t\tinfo.issueType = strings.TrimPrefix(line, \"type: \")
+\t\t\t\t} else if strings.HasPrefix(line, \"priority: \") {
+\t\t\t\t\tinfo.priority = strings.TrimPrefix(line, \"priority: \")
+\t\t\t\t} else if strings.HasPrefix(line, \"summary: \") {
+\t\t\t\t\tinfo.summary = strings.TrimPrefix(line, \"summary: \")
+\t\t\t\t} else if strings.HasPrefix(line, \"status: \") {
+\t\t\t\t\tinfo.status = strings.TrimPrefix(line, \"status: \")
+\t\t\t\t} else if strings.HasPrefix(line, \"assignee: \") {
+\t\t\t\t\tinfo.assignee = strings.TrimPrefix(line, \"assignee: \")
+\t\t\t\t}
+\t\t\t}
+
+\t\t\tissues = append(issues, info)
+\t\t}
+\t}
+
+\tif len(issues) == 0 {
+\t\tfmt.Println(\"No issues found in current directory\")
+\t\treturn
+\t}
+
+\t// Print header
+\tfmt.Printf(\"\033[1m%-12s  %-10s  %-10s  %-42s  %-15s  %-27s\033[0m\n\",
+\t\t\"Key\", \"Type\", \"Priority\", \"Summary\", \"Status\", \"Assignee\")
+\tfmt.Println(strings.Repeat(\"-\", 125))
+
+\t// Print issues
+\tfor _, issue := range issues {
+\t\t// Wrap summary to 40 chars
+\t\tsummary := issue.summary
+\t\tif len(summary) > 40 {
+\t\t\tsummary = summary[:37] + \"...\"
+\t\t}
+
+\t\t// Wrap assignee to 25 chars
+\t\tassignee := issue.assignee
+\t\tif len(assignee) > 25 {
+\t\t\tassignee = assignee[:22] + \"...\"
+\t\t}
+
+\t\tfmt.Printf(\"\033[36m%-12s\033[0m  %-10s  %-10s  %-42s  \033[33m%-15s\033[0m  %-27s\n\",
+\t\t\tissue.key, issue.issueType, issue.priority, summary, issue.status, assignee)
+\t}
+}
+
+// showLinksDirectory displays the links directory structure (old function, keeping for compatibility)
+func (s *Shell) showLinksDirectory(issueDir string) {
+	linksPath := filepath.Join(issueDir, "links")
+
+	if _, err := os.Stat(linksPath); err != nil {
+		fmt.Println("No links found")
+		return
+	}
+
+	entries, err := os.ReadDir(linksPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "links: %v\\n", err)
+		return
+	}
+
+	if len(entries) == 0 {
+		fmt.Println("No links found")
+		return
+	}
+
+	fmt.Println("\\033[1;36mIssue Links:\\033[0m")
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		linkType := entry.Name()
+		linkPath := filepath.Join(linksPath, linkType)
+
+		linkEntries, err := os.ReadDir(linkPath)
+		if err != nil {
+			continue
+		}
+
+		if len(linkEntries) > 0 {
+			fmt.Printf("\\n  \\033[33m%s:\\033[0m\\n", linkType)
+			for _, link := range linkEntries {
+				if link.IsDir() {
+					fmt.Printf("    \\033[34m%s\\033[0m\\n", link.Name())
+				}
+			}
+		}
+	}
+}
